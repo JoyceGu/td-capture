@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1 (build 10)
+
+- Remove the dimmed region guide once a recording stops; show it again during the next countdown.
+- Add Camera background → Portrait touch-up (default 50%): slimmer lower face, smoothed skin around detected faces, brighter and cooler tone with a touch of pink. Applies to the preview and the recording; set it to 0 to turn it off.
+
 ## 0.6.0 (build 9)
 
 - Add Settings → Check for updates using the latest stable GitHub Release, with numeric version and build comparison.

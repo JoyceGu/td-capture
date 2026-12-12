@@ -16,20 +16,33 @@ struct BackgroundSettings: Sendable {
     var mode: Int = 0 // original, blur, image
     var preset: Int = 0
     var strength: Double = 18
+    var beauty: Double = 0 // 0 off ... 1 strongest
     static func load() -> BackgroundSettings {
         let d = UserDefaults.standard
         let savedStrength = d.object(forKey: "camera.background.strength") as? Double ?? 18
-        return BackgroundSettings(mode: min(2, max(0, d.integer(forKey: "camera.background.mode"))), preset: min(backgroundPresets.count-1, max(0, d.integer(forKey: "camera.background.preset"))), strength: min(40, max(4, savedStrength)))
+        let savedBeauty = d.object(forKey: "camera.beauty") as? Double ?? 0.5
+        return BackgroundSettings(mode: min(2, max(0, d.integer(forKey: "camera.background.mode"))), preset: min(backgroundPresets.count-1, max(0, d.integer(forKey: "camera.background.preset"))), strength: min(40, max(4, savedStrength)), beauty: min(1, max(0, savedBeauty)))
     }
     func save() {
         let d = UserDefaults.standard
-        d.set(mode, forKey: "camera.background.mode"); d.set(preset, forKey: "camera.background.preset"); d.set(strength, forKey: "camera.background.strength")
+        d.set(mode, forKey: "camera.background.mode"); d.set(preset, forKey: "camera.background.preset"); d.set(strength, forKey: "camera.background.strength"); d.set(beauty, forKey: "camera.beauty")
     }
     var image: CIImage? {
         guard backgroundPresets.indices.contains(preset), let url = Bundle.main.url(forResource: backgroundPresets[preset].file, withExtension: "png") else { return nil }
         return CIImage(contentsOf: url, options: [.applyOrientationProperty: true])
     }
 }
+
+// Samples farther from the face's center line inside an ellipse, so the face looks narrower.
+private let slimKernel: CIWarpKernel? = CIWarpKernel(source: """
+kernel vec2 slim(vec2 center, vec2 radius, float amount) {
+    vec2 d = destCoord() - center;
+    vec2 n = d / radius;
+    float r2 = dot(n, n);
+    float w = r2 < 1.0 ? (1.0 - r2) * (1.0 - r2) : 0.0;
+    return vec2(center.x + d.x * (1.0 + amount * w), destCoord().y);
+}
+""")
 
 // Accessed exclusively by Recorder.effectsQueue. Vision never blocks audio or encoding.
 final class BackgroundProcessor {
@@ -44,10 +57,67 @@ final class BackgroundProcessor {
     var replacement: CIImage?
     var lastProcessed: Double = 0
     var lastWarning: String?
+    let faceRequest = VNDetectFaceRectanglesRequest()
+    var faces: [CGRect] = []
+    var frameCount = 0
 
     func update(_ value: BackgroundSettings) {
         settings = value; replacement = value.mode == 2 ? value.image : nil
-        lastProcessed = 0; lastWarning = nil
+        lastProcessed = 0; lastWarning = nil; faces = []; frameCount = 0
+    }
+    /// Face rectangles in image coordinates; refreshed every third frame to keep the camera responsive.
+    func detectFaces(in image: CIImage) -> [CGRect] {
+        frameCount += 1
+        guard frameCount % 3 == 1 else { return faces }
+        if (try? VNImageRequestHandler(ciImage: image, orientation: .up, options: [:]).perform([faceRequest])) != nil {
+            let b = image.extent
+            faces = (faceRequest.results ?? []).map { VNImageRectForNormalizedRect($0.boundingBox, Int(b.width), Int(b.height)).offsetBy(dx: b.minX, dy: b.minY) }
+        }
+        return faces
+    }
+    /// Portrait touch-up: slimmer lower face, smoothed skin, brighter, cooler and slightly rosy tone.
+    static func beautify(_ image: CIImage, amount: Double, faces: [CGRect]) -> CIImage {
+        guard amount > 0.01 else { return image }
+        let bounds = image.extent, b = CGFloat(amount)
+        var out = image
+        for face in faces {
+            // Narrow the cheeks and jaw horizontally; the warp fades to zero at the ellipse edge.
+            let center = CGPoint(x: face.midX, y: face.minY + face.height * 0.32)
+            let rx = face.width * 0.8, ry = face.height * 0.62
+            if let kernel = slimKernel {
+                out = kernel.apply(extent: bounds, roiCallback: { _, rect in rect.insetBy(dx: -rx, dy: -4) }, image: out,
+                                   arguments: [CIVector(x: center.x, y: center.y), CIVector(x: rx, y: ry), 0.11 * b])?.cropped(to: bounds) ?? out
+            }
+        }
+        if !faces.isEmpty {
+            // Smooth skin inside soft ellipses around each face; keep the rest of the frame sharp.
+            let radius = max(1.5, bounds.width / 960 * 5)
+            let blurred = out.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius]).cropped(to: bounds)
+            let smooth = blurred.applyingFilter("CIDissolveTransition", parameters: [kCIInputTargetImageKey: out, kCIInputTimeKey: 1 - 0.55 * b])
+            var mask = CIImage(color: .black).cropped(to: bounds)
+            for face in faces {
+                let side = max(face.width, face.height)
+                let spot = CIFilter(name: "CIRadialGradient", parameters: [
+                    kCIInputCenterKey: CIVector(x: face.midX, y: face.midY - face.height * 0.05),
+                    "inputRadius0": side * 0.42, "inputRadius1": side * 0.72,
+                    "inputColor0": CIColor.white, "inputColor1": CIColor.black
+                ])!.outputImage!.cropped(to: bounds)
+                mask = spot.applyingFilter("CIMaximumCompositing", parameters: [kCIInputBackgroundImageKey: mask])
+            }
+            out = smooth.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: out, kCIInputMaskImageKey: mask]).cropped(to: bounds)
+        }
+        // Brighter, lifted shadows, less yellow, a touch of pink.
+        out = out.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: 0.28 * b])
+        out = out.applyingFilter("CIToneCurve", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0.03 * b), "inputPoint1": CIVector(x: 0.25, y: 0.25 + 0.05 * b),
+            "inputPoint2": CIVector(x: 0.5, y: 0.5 + 0.04 * b), "inputPoint3": CIVector(x: 0.75, y: 0.75 + 0.02 * b),
+            "inputPoint4": CIVector(x: 1, y: 1)
+        ])
+        out = out.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1 - 0.12 * b, kCIInputContrastKey: 1 - 0.04 * b, kCIInputBrightnessKey: 0])
+        out = out.applyingFilter("CITemperatureAndTint", parameters: [
+            "inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: 6500 + 700 * b, y: -14 * b)
+        ])
+        return out.cropped(to: bounds)
     }
     static func fit(_ image: CIImage, to bounds: CGRect) -> CIImage {
         var image = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
@@ -75,6 +145,7 @@ final class BackgroundProcessor {
         var image = CIImage(cvPixelBuffer: pixel)
         let scale = min(1, 960 / image.extent.width)
         image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        if settings.beauty > 0.01 { image = Self.beautify(image, amount: settings.beauty, faces: detectFaces(in: image)) }
         guard settings.mode != 0 else { return (image, nil) }
         do {
             // The request and rendering use the same upright image coordinates.
@@ -97,6 +168,8 @@ final class BackgroundPanel: NSObject {
     let strength = NSSlider(value: 18, minValue: 4, maxValue: 40, target: nil, action: nil)
     let heading = NSTextField(labelWithString: "")
     let strengthLabel = NSTextField(labelWithString: "")
+    let beauty = NSSlider(value: 0.5, minValue: 0, maxValue: 1, target: nil, action: nil)
+    let beautyLabel = NSTextField(labelWithString: "")
     let note = NSTextField(wrappingLabelWithString: "")
     let warning = NSTextField(wrappingLabelWithString: "")
     var buttons: [NSButton] = []
@@ -104,7 +177,7 @@ final class BackgroundPanel: NSObject {
     var onChange: ((BackgroundSettings) -> Void)?
     init(settings: BackgroundSettings) {
         self.settings = settings
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 350), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 400), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()
         panel.isReleasedWhenClosed = false; panel.level = .floating
         let root = NSStackView(); root.orientation = .vertical; root.alignment = .leading; root.spacing = 16
@@ -117,6 +190,10 @@ final class BackgroundPanel: NSObject {
         strength.widthAnchor.constraint(equalToConstant: 320).isActive = true
         strength.target = self; strength.action = #selector(strengthChanged); strength.doubleValue = settings.strength
         root.addArrangedSubview(sliderRow)
+        let beautyRow = NSStackView(views: [beautyLabel, beauty]); beautyRow.spacing = 16
+        beauty.widthAnchor.constraint(equalToConstant: 320).isActive = true
+        beauty.target = self; beauty.action = #selector(beautyChanged); beauty.doubleValue = settings.beauty
+        root.addArrangedSubview(beautyRow)
         let presets = NSStackView(); presets.spacing = 12
         for (i, preset) in backgroundPresets.enumerated() {
             let button = NSButton(title: L(preset.name), target: self, action: #selector(presetSelected(_:)))
@@ -140,6 +217,7 @@ final class BackgroundPanel: NSObject {
         heading.stringValue = L("Choose your camera background")
         mode.removeAllItems(); mode.addItems(withTitles: [L("Original background"), L("Blur background"), L("Image background")]); mode.selectItem(at: settings.mode)
         strengthLabel.stringValue = L("Blur strength")
+        beautyLabel.stringValue = L("Portrait touch-up")
         for (i, b) in buttons.enumerated() { b.title = L(backgroundPresets[i].name) }
         note.stringValue = L("Effects appear in the preview and recording. Processed on your Mac; hair, fingers and fast movement may have imperfect edges.")
         refresh()
@@ -151,6 +229,7 @@ final class BackgroundPanel: NSObject {
     func notify() { settings.save(); refresh(); onChange?(settings) }
     @objc func modeChanged() { settings.mode = mode.indexOfSelectedItem; notify() }
     @objc func strengthChanged() { settings.strength = strength.doubleValue; notify() }
+    @objc func beautyChanged() { settings.beauty = beauty.doubleValue; notify() }
     @objc func presetSelected(_ sender: NSButton) { settings.mode = 2; settings.preset = sender.tag; notify() }
     func show() { panel.center(); panel.makeKeyAndOrderFront(nil) }
 }

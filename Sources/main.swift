@@ -757,6 +757,7 @@ final class Studio: NSObject, @unchecked Sendable, NSApplicationDelegate, NSWind
                 let scale = min(1, min(1920 / original.width, 1080 / original.height))
                 let width = max(2, Int(original.width * scale)/2*2), height = max(2, Int(original.height * scale)/2*2)
                 outputURL = url
+                sourcePicker.showRegionGuide()
                 for n in (1...3).reversed() { showStatus("Recording starts in %d…", n); try await Task.sleep(nanoseconds: 1_000_000_000) }
                 controlPanel.startSession(target: target)
                 try await recorder.start(filter: filter, width: width, height: height, microphoneID: micID, url: url, sourceRect: target.sourceRect)
@@ -770,7 +771,7 @@ final class Studio: NSObject, @unchecked Sendable, NSApplicationDelegate, NSWind
     }
     func finishRecording(failure: String? = nil) {
         guard recording, !busy else { return }
-        controlPanel.endSession()
+        controlPanel.endSession(); sourcePicker.hideRegionGuide()
         busy = true; recording = false; start.isEnabled = false; ticker?.invalidate(); ticker = nil
         showStatus("Finishing your MP4. Please keep the app open…")
         Task { @MainActor in

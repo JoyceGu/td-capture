@@ -171,5 +171,8 @@ final class CaptureSourcePicker: NSObject, SCContentSharingPickerObserver {
             NSWorkspace.shared.open(url)
         }
     }
+    // The region guide marks the selected area while choosing and recording; it is removed once a recording is saved.
+    func showRegionGuide() { regionGuide.restore() }
+    func hideRegionGuide() { regionGuide.hide() }
     func close() { selectionGeneration += 1; regionSelector?.cancel(); regionSelector = nil; regionGuide.close(); SCContentSharingPicker.shared.remove(self); SCContentSharingPicker.shared.isActive = false }
 }
